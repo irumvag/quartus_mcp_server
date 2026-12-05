@@ -38,8 +38,12 @@ log = logging.getLogger("quartus-mcp")
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-QUARTUS_BIN = r"C:\altera\13.1\quartus\bin64"
+QUARTUS_ROOTDIR = os.environ.get("QUARTUS_ROOTDIR", r"C:\altera\13.1\quartus")
+QUARTUS_BIN = os.environ.get("QUARTUS_BIN", str(Path(QUARTUS_ROOTDIR) / "bin64"))
+MODELSIM_BIN = os.environ.get("MODELSIM_BIN", r"C:\altera\13.1\modelsim_ase\win32aloem")
 QUARTUS_SH  = str(Path(QUARTUS_BIN) / "quartus_sh.exe")
+QUARTUS_CPF = str(Path(QUARTUS_BIN) / "quartus_cpf.exe")
+QUARTUS_EDA = str(Path(QUARTUS_BIN) / "quartus_eda.exe")
 QUARTUS_MAP = str(Path(QUARTUS_BIN) / "quartus_map.exe")
 QUARTUS_FIT = str(Path(QUARTUS_BIN) / "quartus_fit.exe")
 QUARTUS_ASM = str(Path(QUARTUS_BIN) / "quartus_asm.exe")
@@ -48,12 +52,14 @@ QUARTUS_PGM = str(Path(QUARTUS_BIN) / "quartus_pgm.exe")
 QUARTUS_POW = str(Path(QUARTUS_BIN) / "quartus_pow.exe")
 QUARTUS_DRC = str(Path(QUARTUS_BIN) / "quartus_drc.exe")
 
-DEFAULT_PROJECT_DIR = r"C:\Users\Chairman\Documents\1CST_UR Room\zero\Quartus2"
+DEFAULT_PROJECT_DIR = os.environ.get(
+    "QUARTUS_PROJECT_DIR", r"C:\Users\Chairman\Documents\1CST_UR Room\zero\Quartus2"
+)
 
 QUARTUS_ENV: dict = {
     **os.environ,
-    "QUARTUS_ROOTDIR": r"C:\altera\13.1\quartus",
-    "QUARTUS_ROOTDIR_OVERRIDE": r"C:\altera\13.1\quartus",
+    "QUARTUS_ROOTDIR": QUARTUS_ROOTDIR,
+    "QUARTUS_ROOTDIR_OVERRIDE": os.environ.get("QUARTUS_ROOTDIR_OVERRIDE", QUARTUS_ROOTDIR),
 }
 
 # ---------------------------------------------------------------------------
@@ -109,6 +115,20 @@ def run_tcl(tcl_code: str, cwd: Optional[str] = None, timeout: int = 300) -> dic
     log.info("run_tcl: temp=%s", tcl_path)
     try:
         return run_quartus([QUARTUS_SH, "-t", tcl_path], cwd=work_dir, timeout=timeout)
+    finally:
+        try:
+            os.unlink(tcl_path)
+        except OSError:
+            pass
+
+
+def run_sta_tcl(tcl_code: str, cwd: str, timeout: int = 300) -> dict:
+    """Run Tcl through quartus_sta -t (the ::quartus::sta package only exists there)."""
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".tcl", delete=False, dir=cwd) as tf:
+        tf.write(tcl_code)
+        tcl_path = tf.name
+    try:
+        return run_quartus([QUARTUS_STA, "-t", tcl_path], cwd=cwd, timeout=timeout)
     finally:
         try:
             os.unlink(tcl_path)
@@ -185,6 +205,87 @@ def parse_qsf_pins(qsf_path: str) -> list:
     except OSError:
         pass
     return pins
+
+
+def _unquote(token: str) -> str:
+    """Strip Tcl quoting ("x" or {x}) from a QSF token."""
+    token = token.strip()
+    if len(token) >= 2 and ((token[0] == '"' and token[-1] == '"') or
+                            (token[0] == "{" and token[-1] == "}")):
+        return token[1:-1]
+    return token
+
+
+_TOKEN = r'(?:"[^"]*"|\{[^}]*\}|\S+)'
+
+
+def parse_qsf_instances(qsf_path: str) -> list:
+    """Extract set_instance_assignment lines: {name, value, to, from, section_id}."""
+    out = []
+    try:
+        for line in Path(qsf_path).read_text(errors="replace").splitlines():
+            line = line.strip()
+            if not line.startswith("set_instance_assignment"):
+                continue
+            name = re.search(rf'-name\s+({_TOKEN})', line)
+            to = re.search(rf'-to\s+({_TOKEN})', line)
+            frm = re.search(rf'-from\s+({_TOKEN})', line)
+            sec = re.search(rf'-section_id\s+({_TOKEN})', line)
+            # value = the token right after the -name NAME pair
+            val = re.search(rf'-name\s+{_TOKEN}\s+({_TOKEN})', line)
+            if not name:
+                continue
+            out.append({
+                "name": _unquote(name.group(1)),
+                "value": _unquote(val.group(1)) if val and not val.group(1).startswith("-") else "",
+                "to": _unquote(to.group(1)) if to else "",
+                "from": _unquote(frm.group(1)) if frm else "",
+                "section_id": _unquote(sec.group(1)) if sec else "",
+            })
+    except OSError:
+        pass
+    return out
+
+
+def tcl_brace(s: str) -> str:
+    """Brace-quote a value for Tcl (rejects unbalanced braces)."""
+    if s.count("{") != s.count("}"):
+        raise ValueError(f"Unbalanced braces in value: {s!r}")
+    return "{" + s + "}"
+
+
+def latest(proj_dir: str, pattern: str) -> Optional[Path]:
+    files = sorted(Path(proj_dir).glob(pattern), key=lambda f: f.stat().st_mtime, reverse=True)
+    return files[0] if files else None
+
+
+def parse_rpt_tables(text: str, title: str) -> list:
+    """Parse every ';'-delimited Quartus report table whose title line contains `title`.
+    Returns [{"title": str, "rows": [dict keyed by column header]}]."""
+    lines = text.splitlines()
+    tables = []
+    for i, line in enumerate(lines):
+        s = line.strip()
+        # Title rows look like "; Slow Model Fmax Summary ;" (single cell)
+        if title not in s or not s.startswith(";") or s.strip(";").count(";") != 0:
+            continue
+        k = i + 1
+        while k < len(lines) and not lines[k].strip().startswith(";"):
+            k += 1
+        if k >= len(lines):
+            continue
+        headers = [h.strip() for h in lines[k].strip().strip(";").split(";")]
+        rows = []
+        for row in lines[k + 1:]:
+            r = row.strip()
+            if r.startswith("+"):
+                continue
+            if not r.startswith(";"):
+                break
+            cells = [c.strip() for c in r.strip(";").split(";")]
+            rows.append(dict(zip(headers, cells)))
+        tables.append({"title": s.strip(";").strip(), "rows": rows})
+    return tables
 
 
 def j(data: Any) -> str:
@@ -565,21 +666,20 @@ def get_timing_paths(project_path: str, from_node: str, to_node: str) -> str:
     except ValueError as e:
         return j({"error": str(e)})
     tcl = textwrap.dedent(f"""\
-        package require ::quartus::sta
-        project_open {{{qpf}}}
+        project_open -revision {{{revision}}} {{{qpf}}}
         create_timing_netlist
         read_sdc
         update_timing_netlist
         set paths [get_timing_paths -from {{{from_node}}} -to {{{to_node}}} -npaths 5]
         foreach_in_collection path $paths {{
-            set delay [get_timing_path_info -data_path_delay $path]
-            set slack [get_timing_path_info -slack $path]
+            set delay [get_path_info $path -data_delay]
+            set slack [get_path_info $path -slack]
             puts "PATH:$delay:$slack"
         }}
         delete_timing_netlist
         project_close
     """)
-    r = run_tcl(tcl, cwd=proj_dir, timeout=120)
+    r = run_sta_tcl(tcl, cwd=proj_dir, timeout=180)
     paths = []
     for line in r["stdout"].splitlines():
         if line.startswith("PATH:"):
@@ -700,8 +800,11 @@ def remove_pin_assignment(project_path: str, pin_name: str) -> str:
     text = Path(qsf_path).read_text(errors="replace")
     new_lines, removed = [], 0
     escaped = re.escape(pin_name)
+    pat = re.compile(rf'-to\s+(?:{escaped}|"{escaped}"|\{{{escaped}\}})(?:\s|$)')
     for line in text.splitlines():
-        if re.search(rf'-to\s+{escaped}\s*$', line.strip()):
+        s = line.strip()
+        if (s.startswith("set_location_assignment") or s.startswith("set_instance_assignment")) \
+                and pat.search(s):
             removed += 1
         else:
             new_lines.append(line)
@@ -786,30 +889,75 @@ def get_programmer_cables() -> str:
 
 @mcp.tool()
 def program_device(project_path: str, cable: str = "USB-Blaster",
-                   device_index: int = 1) -> str:
-    """Program an FPGA via JTAG using the most recently compiled .sof file.
+                   device_index: int = 1, file_path: str = "",
+                   mode: str = "JTAG", operation: str = "p") -> str:
+    """Program an FPGA/flash. By default uses the most recently compiled .sof via JTAG.
 
     Args:
         project_path: Path to .qpf file or project directory
         cable: Cable name from get_programmer_cables (default: USB-Blaster)
-        device_index: JTAG chain device index, 1-based (default: 1)
+        device_index: JTAG chain device index, 1-based (default: 1; ignored in AS mode)
+        file_path: Programming file to use (.sof, .pof, .jic). Default: newest .sof
+        mode: 'JTAG' or 'AS' (Active Serial, for .pof to EPCS config flash)
+        operation: quartus_pgm operation, e.g. 'p' (program), 'pv' (program+verify),
+                   'v' (verify), 'r' (erase)
     """
     try:
         _, proj_dir, _ = resolve_project(project_path)
     except ValueError as e:
         return j({"error": str(e)})
-    sof_files = sorted(Path(proj_dir).glob("**/*.sof"),
-                       key=lambda f: f.stat().st_mtime, reverse=True)
-    if not sof_files:
-        return j({"error": "No .sof file found. Run compile_project first."})
-    sof_path = str(sof_files[0])
-    r = run_quartus(
-        [QUARTUS_PGM, "-c", cable, "-m", "JTAG", "-o", f"p;{sof_path}@{device_index}"],
-        cwd=proj_dir, timeout=120,
-    )
-    return j({"success": r["success"], "sof": sof_path, "cable": cable,
-              "device_index": device_index,
-              "stdout": r["stdout"], "stderr": r["stderr"]})
+    if file_path:
+        if not Path(file_path).exists():
+            return j({"error": f"Programming file not found: {file_path}"})
+        prog = file_path
+    else:
+        sof_files = sorted(Path(proj_dir).glob("**/*.sof"),
+                           key=lambda f: f.stat().st_mtime, reverse=True)
+        if not sof_files:
+            return j({"error": "No .sof file found. Run compile_project first."})
+        prog = str(sof_files[0])
+    mode = mode.upper()
+    if mode not in ("JTAG", "AS"):
+        return j({"error": "mode must be 'JTAG' or 'AS'"})
+    if not re.fullmatch(r"[pvrbe]+", operation):
+        return j({"error": f"Invalid operation '{operation}'"})
+    op = f"{operation};{prog}" + (f"@{device_index}" if mode == "JTAG" else "")
+    r = run_quartus([QUARTUS_PGM, "-c", cable, "-m", mode, "-o", op],
+                    cwd=proj_dir, timeout=300)
+    return j({"success": r["success"], "file": prog, "cable": cable, "mode": mode,
+              "operation": operation, "device_index": device_index,
+              "stdout": truncate(r["stdout"], 4000), "stderr": r["stderr"][-2000:]})
+
+
+@mcp.tool()
+def convert_programming_file(input_file: str, output_file: str,
+                             device: str = "", options: str = "") -> str:
+    """Convert programming files with quartus_cpf (e.g. .sof -> .rbf / .pof / .jic / .ttf).
+    Output type is taken from output_file's extension. For .pof/.jic a configuration
+    device (e.g. EPCS16, EPCS64) is required.
+
+    Args:
+        input_file: Source file, typically a .sof
+        output_file: Destination file (.rbf, .pof, .jic, .ttf, .hex ...)
+        device: Configuration device for .pof/.jic, e.g. 'EPCS16'
+        options: Optional extra quartus_cpf option string, e.g. '--option=bitstream_compression=on'
+    """
+    if not Path(input_file).exists():
+        return j({"error": f"Input file not found: {input_file}"})
+    ext = Path(output_file).suffix.lower()
+    cwd = str(Path(input_file).parent)
+    if ext in (".pof", ".jic"):
+        if not device:
+            return j({"error": f"'device' (e.g. EPCS16) is required for {ext} output"})
+        cmd = [QUARTUS_CPF, "-c", "-d", device, input_file, output_file]
+    else:
+        cmd = [QUARTUS_CPF, "-c", input_file, output_file]
+    if options:
+        cmd[1:1] = options.split()
+    r = run_quartus(cmd, cwd=cwd, timeout=180)
+    return j({"success": r["success"] and Path(output_file).exists(),
+              "output_file": output_file, "command": " ".join(cmd[1:]),
+              "stdout": truncate(r["stdout"], 3000), "stderr": r["stderr"][-1500:]})
 
 
 # ---------------------------------------------------------------------------
@@ -1015,8 +1163,8 @@ def remove_file_from_project(project_path: str, file_path: str) -> str:
     text = Path(qsf_path).read_text(errors="replace")
     new_lines, removed = [], 0
     for line in text.splitlines():
-        norm_line = line.replace("\\", "/").lower()
-        if norm_target in norm_line and "_file" in norm_line:
+        m = re.match(rf'\s*set_global_assignment\s+-name\s+\S+_FILE\s+({_TOKEN})', line)
+        if m and _unquote(m.group(1)).replace("\\", "/").lower() == norm_target:
             removed += 1
         else:
             new_lines.append(line)
@@ -1090,6 +1238,535 @@ def execute_tcl_command(tcl_code: str, project_path: str = "") -> str:
     return j({"success": r["success"],
               "stdout": truncate(r["stdout"], 6000),
               "stderr": r["stderr"][-2000:]})
+
+
+# ---------------------------------------------------------------------------
+# 9. Project open / revisions
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def open_project(project_path: str) -> str:
+    """Verify an existing project can be opened and return its key settings.
+    (Server is stateless: this validates the project; pass project_path to later tools.)
+
+    Args:
+        project_path: Path to .qpf file or project directory
+    """
+    try:
+        qpf, proj_dir, revision = resolve_project(project_path)
+    except ValueError as e:
+        return j({"error": str(e)})
+    qsf_path = find_qsf(proj_dir, revision)
+    info: dict = {"opened": qsf_path is not None, "qpf": qpf, "directory": proj_dir,
+                  "revision": revision, "qsf": qsf_path}
+    if qsf_path:
+        for a in parse_qsf(qsf_path):
+            if a["name"] in ("FAMILY", "DEVICE", "TOP_LEVEL_ENTITY"):
+                info[a["name"].lower()] = a["value"]
+    else:
+        info["error"] = f"No .qsf for revision '{revision}' in {proj_dir}"
+    return j(info)
+
+
+@mcp.tool()
+def list_revisions(project_path: str) -> str:
+    """List all revisions of a project and the current one.
+
+    Args:
+        project_path: Path to .qpf file or project directory
+    """
+    try:
+        qpf, proj_dir, revision = resolve_project(project_path)
+    except ValueError as e:
+        return j({"error": str(e)})
+    tcl = textwrap.dedent(f"""\
+        package require ::quartus::project
+        project_open -revision {{{revision}}} {{{qpf}}}
+        foreach r [get_project_revisions {{{qpf}}}] {{ puts "REV:$r" }}
+        project_close
+    """)
+    r = run_tcl(tcl, cwd=proj_dir)
+    revs = [l[4:] for l in r["stdout"].splitlines() if l.startswith("REV:")]
+    return j({"current": revision, "revisions": revs, "success": bool(revs),
+              "stderr": r["stderr"][-500:] if not revs else ""})
+
+
+@mcp.tool()
+def create_revision(project_path: str, name: str, based_on: str = "",
+                    set_current: bool = True) -> str:
+    """Create a new project revision (a copy of settings you can modify independently).
+
+    Args:
+        project_path: Path to .qpf file or project directory
+        name: New revision name
+        based_on: Existing revision to copy (default: current revision)
+        set_current: Make the new revision the current one (default True)
+    """
+    try:
+        qpf, proj_dir, revision = resolve_project(project_path)
+    except ValueError as e:
+        return j({"error": str(e)})
+    base = based_on or revision
+    tcl = textwrap.dedent(f"""\
+        package require ::quartus::project
+        project_open -revision {{{revision}}} {{{qpf}}}
+        create_revision {{{name}}} -based_on {{{base}}} {"-set_current" if set_current else ""}
+        project_close
+        puts "REV_CREATED"
+    """)
+    r = run_tcl(tcl, cwd=proj_dir)
+    return j({"created": "REV_CREATED" in r["stdout"], "name": name, "based_on": base,
+              "set_current": set_current, "stderr": r["stderr"][-800:]})
+
+
+@mcp.tool()
+def set_current_revision(project_path: str, name: str) -> str:
+    """Make an existing revision the project's current revision.
+
+    Args:
+        project_path: Path to .qpf file or project directory
+        name: Revision name
+    """
+    try:
+        qpf, proj_dir, revision = resolve_project(project_path)
+    except ValueError as e:
+        return j({"error": str(e)})
+    tcl = textwrap.dedent(f"""\
+        package require ::quartus::project
+        project_open -revision {{{revision}}} {{{qpf}}}
+        set_current_revision {{{name}}}
+        project_close
+        puts "REV_SET"
+    """)
+    r = run_tcl(tcl, cwd=proj_dir)
+    return j({"set": "REV_SET" in r["stdout"], "current": name, "stderr": r["stderr"][-800:]})
+
+
+# ---------------------------------------------------------------------------
+# 10. Instance assignments & bulk pins
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def get_instance_assignments(project_path: str, name_filter: str = "") -> str:
+    """List set_instance_assignment entries (IO_STANDARD, WEAK_PULL_UP_RESISTOR,
+    CURRENT_STRENGTH_NEW, ...) from the .qsf.
+
+    Args:
+        project_path: Path to .qpf file or project directory
+        name_filter: Only return assignments whose name contains this text (case-insensitive)
+    """
+    try:
+        qpf, proj_dir, revision = resolve_project(project_path)
+    except ValueError as e:
+        return j({"error": str(e)})
+    qsf_path = find_qsf(proj_dir, revision)
+    if not qsf_path:
+        return j({"error": f"No .qsf file found in {proj_dir}"})
+    items = parse_qsf_instances(qsf_path)
+    if name_filter:
+        items = [a for a in items if name_filter.lower() in a["name"].lower()]
+    return j({"assignments": items, "count": len(items), "qsf": qsf_path})
+
+
+@mcp.tool()
+def set_instance_assignment(project_path: str, name: str, value: str, to: str,
+                            from_node: str = "") -> str:
+    """Set an instance assignment, e.g. name='WEAK_PULL_UP_RESISTOR' value='ON' to='key[0]'.
+
+    Args:
+        project_path: Path to .qpf file or project directory
+        name: Assignment name (IO_STANDARD, WEAK_PULL_UP_RESISTOR, CURRENT_STRENGTH_NEW, ...)
+        value: Assignment value
+        to: Target node/pin name
+        from_node: Optional source node (for point-to-point assignments)
+    """
+    try:
+        qpf, proj_dir, revision = resolve_project(project_path)
+        frm = f" -from {tcl_brace(from_node)}" if from_node else ""
+        line = f"set_instance_assignment -name {name} {tcl_brace(value)}{frm} -to {tcl_brace(to)}"
+    except ValueError as e:
+        return j({"error": str(e)})
+    tcl = textwrap.dedent(f"""\
+        package require ::quartus::project
+        project_open -revision {{{revision}}} {{{qpf}}}
+        {line}
+        export_assignments
+        project_close
+        puts "INST_SET"
+    """)
+    r = run_tcl(tcl, cwd=proj_dir)
+    return j({"set": "INST_SET" in r["stdout"], "name": name, "value": value, "to": to,
+              "from": from_node, "stderr": r["stderr"][-800:]})
+
+
+@mcp.tool()
+def import_pin_assignments(project_path: str, pins: Optional[list[dict]] = None,
+                           csv_path: str = "") -> str:
+    """Assign many pins in one Quartus session. Provide either `pins` or a `csv_path`.
+    Each pin: {"signal": "LEDR[0]", "location": "PIN_G19", "io_standard": "2.5 V"}.
+    CSV columns: signal,location[,io_standard] (header row required).
+
+    Args:
+        project_path: Path to .qpf file or project directory
+        pins: List of pin dicts
+        csv_path: Path to a CSV file with signal,location,io_standard columns
+    """
+    import csv
+    try:
+        qpf, proj_dir, revision = resolve_project(project_path)
+    except ValueError as e:
+        return j({"error": str(e)})
+    entries = list(pins or [])
+    if csv_path:
+        try:
+            with open(csv_path, newline="") as f:
+                for row in csv.DictReader(f):
+                    row = {k.strip().lower(): (v or "").strip() for k, v in row.items() if k}
+                    entries.append(row)
+        except OSError as e:
+            return j({"error": f"Cannot read CSV: {e}"})
+    if not entries:
+        return j({"error": "No pins given (use pins or csv_path)"})
+    lines, bad = [], []
+    for p in entries:
+        sig, loc = p.get("signal", ""), p.get("location", "")
+        if not sig or not loc:
+            bad.append(p)
+            continue
+        if not loc.upper().startswith("PIN_"):
+            loc = "PIN_" + loc
+        try:
+            lines.append(f"set_location_assignment {loc} -to {tcl_brace(sig)}")
+            if p.get("io_standard"):
+                lines.append(f"set_instance_assignment -name IO_STANDARD "
+                             f"{tcl_brace(p['io_standard'])} -to {tcl_brace(sig)}")
+        except ValueError:
+            bad.append(p)
+    body = "\n".join(lines)
+    tcl = (f"package require ::quartus::project\n"
+           f"project_open -revision {{{revision}}} {{{qpf}}}\n{body}\n"
+           f"export_assignments\nproject_close\nputs \"PINS_IMPORTED\"\n")
+    r = run_tcl(tcl, cwd=proj_dir)
+    return j({"imported": "PINS_IMPORTED" in r["stdout"],
+              "count": len(entries) - len(bad), "skipped": bad,
+              "stderr": r["stderr"][-800:]})
+
+
+@mcp.tool()
+def export_pin_assignments(project_path: str, output_csv: str) -> str:
+    """Export pin locations (with IO_STANDARD where set) to a CSV file.
+
+    Args:
+        project_path: Path to .qpf file or project directory
+        output_csv: Destination CSV path
+    """
+    import csv
+    try:
+        qpf, proj_dir, revision = resolve_project(project_path)
+    except ValueError as e:
+        return j({"error": str(e)})
+    qsf_path = find_qsf(proj_dir, revision)
+    if not qsf_path:
+        return j({"error": f"No .qsf file found in {proj_dir}"})
+    io = {a["to"]: a["value"] for a in parse_qsf_instances(qsf_path)
+          if a["name"] == "IO_STANDARD"}
+    pins = parse_qsf_pins(qsf_path)
+    with open(output_csv, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["signal", "location", "io_standard"])
+        for p in pins:
+            sig = _unquote(p["signal"])
+            w.writerow([sig, p["location"], io.get(sig, "")])
+    return j({"exported": True, "count": len(pins), "output_csv": output_csv})
+
+
+# ---------------------------------------------------------------------------
+# 11. SDC / timing
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def create_sdc_file(project_path: str, clocks: list[dict], derive_pll_clocks: bool = True,
+                    derive_clock_uncertainty: bool = True, extra_constraints: str = "",
+                    overwrite: bool = False) -> str:
+    """Write a Synopsys Design Constraints (.sdc) file and register it as SDC_FILE.
+    Each clock: {"name": "clk50", "port": "CLOCK_50", "period_ns": 20.0}.
+
+    Args:
+        project_path: Path to .qpf file or project directory
+        clocks: List of clock definitions
+        derive_pll_clocks: Add derive_pll_clocks (default True)
+        derive_clock_uncertainty: Add derive_clock_uncertainty (default True)
+        extra_constraints: Additional raw SDC lines appended at the end
+        overwrite: Overwrite an existing <revision>.sdc (default False)
+    """
+    try:
+        qpf, proj_dir, revision = resolve_project(project_path)
+    except ValueError as e:
+        return j({"error": str(e)})
+    sdc = Path(proj_dir) / f"{revision}.sdc"
+    if sdc.exists() and not overwrite:
+        return j({"error": f"{sdc} exists. Pass overwrite=true to replace it.",
+                  "existing_content": sdc.read_text(errors="replace")[:3000]})
+    out = [f"# Generated by quartus-mcp for revision {revision}", ""]
+    for c in clocks:
+        try:
+            name, port, period = c["name"], c["port"], float(c["period_ns"])
+        except (KeyError, ValueError, TypeError):
+            return j({"error": f"Bad clock entry {c}; need name, port, period_ns"})
+        out.append(f"create_clock -name {{{name}}} -period {period:g} [get_ports {{{port}}}]")
+    out.append("")
+    if derive_pll_clocks:
+        out.append("derive_pll_clocks")
+    if derive_clock_uncertainty:
+        out.append("derive_clock_uncertainty")
+    if extra_constraints:
+        out += ["", extra_constraints.strip()]
+    sdc.write_text("\n".join(out) + "\n")
+    # Register in QSF unless already there
+    qsf_path = find_qsf(proj_dir, revision)
+    registered = False
+    if qsf_path:
+        already = any(a["name"] == "SDC_FILE" and Path(a["value"]).name == sdc.name
+                      for a in parse_qsf(qsf_path))
+        if not already:
+            r = run_tcl(textwrap.dedent(f"""\
+                package require ::quartus::project
+                project_open -revision {{{revision}}} {{{qpf}}}
+                set_global_assignment -name SDC_FILE {{{sdc.name}}}
+                export_assignments
+                project_close
+                puts "SDC_REG"
+            """), cwd=proj_dir)
+            registered = "SDC_REG" in r["stdout"]
+        else:
+            registered = True
+    return j({"sdc_file": str(sdc), "registered_in_qsf": registered,
+              "content": "\n".join(out)})
+
+
+@mcp.tool()
+def get_fmax_summary(project_path: str) -> str:
+    """Return the Fmax Summary tables (per timing corner) from the latest .sta.rpt.
+
+    Args:
+        project_path: Path to .qpf file or project directory
+    """
+    try:
+        _, proj_dir, _ = resolve_project(project_path)
+    except ValueError as e:
+        return j({"error": str(e)})
+    rpt = latest(proj_dir, "*.sta.rpt")
+    if not rpt:
+        return j({"error": "No .sta.rpt found. Run run_timing_analysis first."})
+    tables = parse_rpt_tables(rpt.read_text(errors="replace"), "Fmax Summary")
+    return j({"file": str(rpt), "tables": tables,
+              "note": "" if tables else "No Fmax table found (are clocks constrained?)"})
+
+
+@mcp.tool()
+def get_worst_slack(project_path: str) -> str:
+    """Compute setup/hold worst slack and TNS per clock domain using quartus_sta.
+    Negative slack = timing violation.
+
+    Args:
+        project_path: Path to .qpf file or project directory
+    """
+    try:
+        qpf, proj_dir, revision = resolve_project(project_path)
+    except ValueError as e:
+        return j({"error": str(e)})
+    tcl = textwrap.dedent(f"""\
+        project_open -revision {{{revision}}} {{{qpf}}}
+        create_timing_netlist
+        read_sdc
+        update_timing_netlist
+        foreach analysis {{setup hold recovery removal}} {{
+            foreach d [get_clock_domain_info -$analysis] {{
+                puts "DOM:$analysis:[lindex $d 0]:[lindex $d 1]:[lindex $d 2]"
+            }}
+        }}
+        delete_timing_netlist
+        project_close
+    """)
+    r = run_sta_tcl(tcl, cwd=proj_dir)
+    domains = []
+    for l in r["stdout"].splitlines():
+        if l.startswith("DOM:"):
+            parts = l.split(":", 4)
+            if len(parts) == 5:
+                domains.append({"analysis": parts[1], "clock": parts[2],
+                                "slack_ns": parts[3], "tns_ns": parts[4]})
+    failing = []
+    for d in domains:
+        try:
+            if float(d["slack_ns"]) < 0:
+                failing.append(d)
+        except ValueError:
+            pass
+    return j({"domains": domains, "failing": failing, "timing_met": bool(domains) and not failing,
+              "stderr": r["stderr"][-800:] if not domains else "",
+              "raw_output": "" if domains else truncate(r["stdout"], 2000)})
+
+
+@mcp.tool()
+def report_unconstrained_paths(project_path: str) -> str:
+    """Report unconstrained clocks, ports and paths (report_ucp) via quartus_sta.
+
+    Args:
+        project_path: Path to .qpf file or project directory
+    """
+    try:
+        qpf, proj_dir, revision = resolve_project(project_path)
+    except ValueError as e:
+        return j({"error": str(e)})
+    tcl = textwrap.dedent(f"""\
+        project_open -revision {{{revision}}} {{{qpf}}}
+        create_timing_netlist
+        read_sdc
+        update_timing_netlist
+        report_ucp -stdout
+        delete_timing_netlist
+        project_close
+    """)
+    r = run_sta_tcl(tcl, cwd=proj_dir)
+    return j({"success": r["success"], "report": truncate(r["stdout"], 6000),
+              "stderr": r["stderr"][-800:]})
+
+
+# ---------------------------------------------------------------------------
+# 12. Generic report panels
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def get_report_panel(project_path: str, panel_name: str = "", max_rows: int = 200) -> str:
+    """Read any compilation report panel through the ::quartus::report API.
+    With panel_name empty, lists all panel names. Otherwise returns rows of the first
+    panel whose name contains panel_name (case-insensitive), e.g. 'Resource Usage Summary'.
+
+    Args:
+        project_path: Path to .qpf file or project directory
+        panel_name: Full or partial panel name ('' to list panels)
+        max_rows: Maximum rows to return (default 200)
+    """
+    try:
+        qpf, proj_dir, revision = resolve_project(project_path)
+        pat = tcl_brace(f"*{panel_name}*")
+    except ValueError as e:
+        return j({"error": str(e)})
+    if not panel_name:
+        body = 'foreach n [get_report_panel_names] { puts "PANEL:$n" }'
+    else:
+        body = textwrap.dedent(f"""\
+            set found ""
+            foreach n [get_report_panel_names] {{
+                if {{[string match -nocase {pat} $n]}} {{ set found $n; break }}
+            }}
+            if {{$found eq ""}} {{ puts "NOTFOUND" }} else {{
+                puts "NAME:$found"
+                set id [get_report_panel_id $found]
+                set n [get_number_of_rows -id $id]
+                for {{set i 0}} {{$i < $n && $i < {int(max_rows)}}} {{incr i}} {{
+                    puts "ROW:[join [get_report_panel_row -row $i -id $id] "\\t"]"
+                }}
+                puts "TOTAL:$n"
+            }}""")
+    tcl = (f"package require ::quartus::project\npackage require ::quartus::report\n"
+           f"project_open -revision {{{revision}}} {{{qpf}}}\nload_report\n{body}\n"
+           f"unload_report\nproject_close\n")
+    r = run_tcl(tcl, cwd=proj_dir)
+    out = r["stdout"].splitlines()
+    if not panel_name:
+        panels = [l[6:] for l in out if l.startswith("PANEL:")]
+        return j({"panels": panels, "count": len(panels),
+                  "stderr": r["stderr"][-800:] if not panels else ""})
+    if "NOTFOUND" in out:
+        return j({"error": f"No panel matching '{panel_name}'. Call with panel_name='' to list."})
+    rows = [l[4:].split("\t") for l in out if l.startswith("ROW:")]
+    name = next((l[5:] for l in out if l.startswith("NAME:")), "")
+    total = next((l[6:] for l in out if l.startswith("TOTAL:")), "")
+    if rows:
+        header, data = rows[0], rows[1:]
+        data = [dict(zip(header, row)) if len(row) == len(header) else row for row in data]
+    else:
+        header, data = [], []
+    return j({"panel": name, "header": header, "rows": data, "total_rows": total,
+              "stderr": r["stderr"][-800:] if not rows else ""})
+
+
+# ---------------------------------------------------------------------------
+# 13. Simulation
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def generate_simulation_netlist(project_path: str, tool: str = "modelsim_oem",
+                                language: str = "verilog") -> str:
+    """Write a gate-level simulation netlist with quartus_eda (run after fitting).
+    Output goes to simulation/<tool>/ in the project directory.
+
+    Args:
+        project_path: Path to .qpf file or project directory
+        tool: EDA tool id: 'modelsim_oem' (ModelSim-Altera), 'modelsim', 'questasim', ...
+        language: 'verilog' or 'vhdl'
+    """
+    try:
+        qpf, proj_dir, revision = resolve_project(project_path)
+    except ValueError as e:
+        return j({"error": str(e)})
+    language = language.lower()
+    if language not in ("verilog", "vhdl"):
+        return j({"error": "language must be 'verilog' or 'vhdl'"})
+    r = run_quartus([QUARTUS_EDA, revision, "--simulation", f"--tool={tool}",
+                     f"--format={language}"], cwd=proj_dir, timeout=300)
+    ext = "*.vo" if language == "verilog" else "*.vho"
+    netlists = [str(f) for f in Path(proj_dir).glob(f"simulation/**/{ext}")]
+    sdo = [str(f) for f in Path(proj_dir).glob("simulation/**/*.sdo")]
+    return j({"success": r["success"], "netlists": netlists, "sdo_files": sdo,
+              "stdout": truncate(r["stdout"], 3000), "stderr": r["stderr"][-1000:]})
+
+
+@mcp.tool()
+def run_rtl_simulation(work_dir: str, testbench_top: str, files: list[str],
+                       run_time: str = "-all", timeout: int = 300) -> str:
+    """Compile HDL sources + testbench and run them in ModelSim-Altera (command-line, no GUI).
+    Returns the simulation transcript ($display output, assertion errors, etc.).
+
+    Args:
+        work_dir: Directory where the 'work' library and transcript are created
+        testbench_top: Top-level testbench module/entity name
+        files: HDL files to compile in order (.v/.sv -> vlog, .vhd/.vhdl -> vcom)
+        run_time: Simulation time, e.g. '1us', '500 ns', or '-all' (until $finish)
+        timeout: Max seconds (default 300)
+    """
+    exe = ".exe" if os.name == "nt" else ""
+    vlib, vlog, vcom, vsim = (str(Path(MODELSIM_BIN) / f"{t}{exe}")
+                              for t in ("vlib", "vlog", "vcom", "vsim"))
+    if not Path(vsim).exists():
+        return j({"error": f"ModelSim not found at {MODELSIM_BIN}. Set MODELSIM_BIN env var."})
+    os.makedirs(work_dir, exist_ok=True)
+    log_out = []
+    r = run_quartus([vlib, "work"], cwd=work_dir, timeout=60)
+    log_out.append(r["stdout"] + r["stderr"])
+    for f in files:
+        suffix = Path(f).suffix.lower()
+        if suffix in (".vhd", ".vhdl"):
+            cmd = [vcom, "-work", "work", f]
+        elif suffix == ".sv":
+            cmd = [vlog, "-sv", "-work", "work", f]
+        else:
+            cmd = [vlog, "-work", "work", f]
+        r = run_quartus(cmd, cwd=work_dir, timeout=120)
+        log_out.append(r["stdout"] + r["stderr"])
+        if not r["success"]:
+            return j({"stage": "compile", "file": f, "success": False,
+                      "output": truncate("\n".join(log_out), 6000)})
+    do = f"run {run_time}; quit -f"
+    r = run_quartus([vsim, "-c", "-do", do, f"work.{testbench_top}"],
+                    cwd=work_dir, timeout=timeout)
+    out = r["stdout"] + r["stderr"]
+    errors = [l.strip() for l in out.splitlines() if l.startswith("# ** Error") or
+              l.startswith("# ** Fatal")]
+    return j({"stage": "simulate", "success": r["success"] and not errors,
+              "errors": errors, "transcript": truncate(out, 8000)})
 
 
 # ---------------------------------------------------------------------------

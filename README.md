@@ -38,7 +38,7 @@ cd quartus-mcp-server
 ### 2. Install the Python dependency
 
 ```bash
-pip install mcp>=1.0.0
+pip install "mcp>=1.0.0,<2"
 ```
 
 Or use the requirements file:
@@ -103,11 +103,14 @@ Edit (or create) `C:\Users\YOUR_NAME\.claude\settings.json`:
 
 ### If Quartus is not in `C:\altera\13.1\`
 
-Open `quartus_mcp_server.py` and update line 22:
+Set these environment variables in the `env` block of your settings file (no code edits needed):
 
-```python
-QUARTUS_BIN = r"C:\altera\13.1\quartus\bin64"   # ← change this
-```
+| Variable              | Default                                   |
+| --------------------- | ----------------------------------------- |
+| `QUARTUS_ROOTDIR`     | `C:\altera\13.1\quartus`                   |
+| `QUARTUS_BIN`         | `%QUARTUS_ROOTDIR%\bin64`                  |
+| `MODELSIM_BIN`        | `C:\altera\13.1\modelsim_ase\win32aloem`    |
+| `QUARTUS_PROJECT_DIR` | Working dir used when no project is given |
 
 ### Activate
 
@@ -125,7 +128,7 @@ Claude will call `get_device_families` and return a list like `Cyclone IV E`, `S
 
 ---
 
-## Available Tools (38)
+## Available Tools (52)
 
 ### Project Management
 
@@ -133,6 +136,7 @@ Claude will call `get_device_families` and return a list like `Cyclone IV E`, `S
 | ------------------ | ------------------------------------------------------ |
 | `create_project`   | Create a new project (name, directory, family, device) |
 | `open_project`     | Open and verify an existing project                    |
+| `list_revisions` / `create_revision` / `set_current_revision` | Manage project revisions |
 | `close_project`    | Close the current project                              |
 | `get_project_info` | Read family, device, top-level entity                  |
 | `list_projects`    | Find all `.qpf` files in a directory tree              |
@@ -157,6 +161,10 @@ Claude will call `get_device_families` and return a list like `Cyclone IV E`, `S
 | `get_timing_summary`  | Read the `.sta.summary` report             |
 | `get_clock_summary`   | Get all clock names and periods            |
 | `get_timing_paths`    | Get timing paths between two nodes         |
+| `create_sdc_file`     | Write a `.sdc` with clocks and register it as `SDC_FILE` |
+| `get_fmax_summary`    | Fmax per clock for each timing corner      |
+| `get_worst_slack`     | Setup/hold/recovery/removal slack and TNS per clock |
+| `report_unconstrained_paths` | List unconstrained clocks, ports and paths |
 
 ### Pin Assignments & Device
 
@@ -169,6 +177,10 @@ Claude will call `get_device_families` and return a list like `Cyclone IV E`, `S
 | `remove_pin_assignment`  | Remove a pin location assignment                                |
 | `get_global_assignments` | Read all `set_global_assignment` entries                        |
 | `set_global_assignment`  | Write a global assignment (e.g. `SDC_FILE`, `TOP_LEVEL_ENTITY`) |
+| `get_instance_assignments` | Read `set_instance_assignment` entries (I/O standard, pull-ups...) |
+| `set_instance_assignment`  | Write any instance assignment (e.g. `WEAK_PULL_UP_RESISTOR`) |
+| `import_pin_assignments`   | Assign many pins in one session, from a list or a CSV file |
+| `export_pin_assignments`   | Export pins (+ I/O standard) to CSV |
 
 ### JTAG / Programmer
 
@@ -176,7 +188,8 @@ Claude will call `get_device_families` and return a list like `Cyclone IV E`, `S
 | ----------------------- | ------------------------------------------------ |
 | `detect_jtag_devices`   | Detect JTAG-connected devices                    |
 | `get_programmer_cables` | List available cables (USB-Blaster, etc.)        |
-| `program_device`        | Program an FPGA using the latest `.sof` via JTAG |
+| `program_device`        | Program via JTAG or AS (latest `.sof` or a given file; program/verify/erase) |
+| `convert_programming_file` | Convert `.sof` to `.rbf` / `.pof` / `.jic` with `quartus_cpf` |
 
 ### Reports & Analysis
 
@@ -186,6 +199,15 @@ Claude will call `get_device_families` and return a list like `Cyclone IV E`, `S
 | `get_resource_usage`    | Get LUT/register/memory utilization           |
 | `get_power_report`      | Run `quartus_pow` and return the power report |
 | `run_design_rule_check` | Run `quartus_drc`                             |
+| `read_report_file`      | Read a raw report file (`flow`, `map`, `fit`, ...) |
+| `get_report_panel`      | Read any report panel via the Quartus report API (or list panels) |
+
+### Simulation
+
+| Tool                          | Description                                                    |
+| ----------------------------- | -------------------------------------------------------------- |
+| `generate_simulation_netlist` | Write a gate-level netlist with `quartus_eda`                  |
+| `run_rtl_simulation`          | Compile sources and a testbench, run ModelSim-Altera headless  |
 
 ### File Management
 
@@ -247,8 +269,8 @@ Claude: [calls detect_jtag_devices, then program_device] ✓ Programming success
 
 ```
 quartus-mcp-server/
-├── quartus_mcp_server.py   # MCP server — all 38 tools
-├── requirements.txt        # pip dependency (mcp>=1.0.0)
+├── quartus_mcp_server.py   # MCP server — all 52 tools
+├── requirements.txt        # pip dependency (mcp 1.x)
 ├── .claude/
 │   └── settings.json       # Registers server with Claude Code
 └── README.md               # This file
@@ -273,11 +295,11 @@ quartus-mcp-server/
 
 **Compilation hangs**
 
-- Full compilation has a 600-second timeout. Very large designs may exceed this. Edit `timeout=600` in `tool_compile_project` to increase it.
+- Full compilation has a 900-second timeout. Very large designs may exceed this. Edit `timeout = 900` in `compile_project` to increase it.
 
 **`mcp` import error on startup**
 
-- Run `pip install mcp` again in the same Python environment Claude Code uses.
+- This server needs mcp 1.x (`mcp>=1.0.0,<2`); mcp 2.x renamed FastMCP. Run `pip install "mcp>=1.0.0,<2"` in the same Python environment Claude Code uses.
 
 ---
 
@@ -291,7 +313,6 @@ MIT — free to use, modify, and distribute.
 
 Pull requests are welcome. To add a new tool:
 
-1. Write the implementation function (`tool_your_name(...)`) in `quartus_mcp_server.py`
-2. Add a `Tool(...)` entry to the `TOOLS` list
-3. Add a dispatch entry to `TOOL_HANDLERS`
-4. Update the table in this README
+1. Write a function in `quartus_mcp_server.py` decorated with `@mcp.tool()`, with a docstring and an `Args:` section (FastMCP builds the schema from these)
+2. Use `resolve_project()`, then `run_tcl()` / `run_sta_tcl()` / `run_quartus()`, and return `j({...})`
+3. Update the table in this README
